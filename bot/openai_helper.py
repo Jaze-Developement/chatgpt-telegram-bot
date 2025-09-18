@@ -5,7 +5,8 @@ import os
 
 import tiktoken
 
-import openai
+import httpx
+from openai import AsyncOpenAI, BadRequestError, OpenAIError, RateLimitError
 
 import requests
 import json
@@ -16,7 +17,8 @@ from calendar import monthrange
 GPT_3_MODELS = ("gpt-3.5-turbo", "gpt-3.5-turbo-0301")
 GPT_4_MODELS = ("gpt-4", "gpt-4-0314")
 GPT_4_32K_MODELS = ("gpt-4-32k", "gpt-4-32k-0314")
-GPT_ALL_MODELS = GPT_3_MODELS + GPT_4_MODELS + GPT_4_32K_MODELS
+GPT_5_MODELS = ("gpt-5",)
+GPT_ALL_MODELS = GPT_3_MODELS + GPT_4_MODELS + GPT_4_32K_MODELS + GPT_5_MODELS
 
 
 def default_max_tokens(model: str) -> int:
@@ -25,7 +27,13 @@ def default_max_tokens(model: str) -> int:
     :param model: The model name
     :return: The default number of max tokens
     """
-    return 1200 if model in GPT_3_MODELS else 2400
+    if model in GPT_3_MODELS:
+        return 1200
+    if model in GPT_4_MODELS + GPT_4_32K_MODELS:
+        return 2400
+    if model in GPT_5_MODELS:
+        return 4096
+    return 2400
 
 # Load translations
 parent_dir_path = os.path.join(os.path.dirname(__file__), os.pardir)
@@ -61,8 +69,13 @@ class OpenAIHelper:
         Initializes the OpenAI helper class with the given configuration.
         :param config: A dictionary containing the GPT configuration
         """
-        openai.api_key = config['api_key']
-        openai.proxy = config['proxy']
+        self.api_key = config['api_key']
+        self.proxy = config.get('proxy')
+        http_client = None
+        if self.proxy:
+            http_client = httpx.AsyncClient(proxies=self.proxy)
+        self.http_client = http_client
+        self.client = AsyncOpenAI(api_key=self.api_key, http_client=http_client)
         self.config = config
         self.conversations: dict[int: list] = {}  # {chat_id: history}
         self.last_updated: dict[int: datetime] = {}  # {chat_id: last_update_timestamp}
@@ -89,24 +102,25 @@ class OpenAIHelper:
 
         if len(response.choices) > 1 and self.config['n_choices'] > 1:
             for index, choice in enumerate(response.choices):
-                content = choice['message']['content'].strip()
+                content = (choice.message.content or '').strip()
                 if index == 0:
                     self.__add_to_history(chat_id, role="assistant", content=content)
                 answer += f'{index + 1}\u20e3\n'
                 answer += content
                 answer += '\n\n'
         else:
-            answer = response.choices[0]['message']['content'].strip()
+            answer = (response.choices[0].message.content or '').strip()
             self.__add_to_history(chat_id, role="assistant", content=answer)
 
         bot_language = self.config['bot_language']
         if self.config['show_usage']:
+            usage = response.usage
             answer += "\n\n---\n" \
-                      f"💰 {str(response.usage['total_tokens'])} {localized_text('stats_tokens', bot_language)}" \
-                      f" ({str(response.usage['prompt_tokens'])} {localized_text('prompt', bot_language)}," \
-                      f" {str(response.usage['completion_tokens'])} {localized_text('completion', bot_language)})"
+                      f"💰 {str(usage.total_tokens)} {localized_text('stats_tokens', bot_language)}" \
+                      f" ({str(usage.prompt_tokens)} {localized_text('prompt', bot_language)}," \
+                      f" {str(usage.completion_tokens)} {localized_text('completion', bot_language)})"
 
-        return answer, response.usage['total_tokens']
+        return answer, response.usage.total_tokens
 
     async def get_chat_response_stream(self, chat_id: int, query: str):
         """
@@ -119,10 +133,10 @@ class OpenAIHelper:
 
         answer = ''
         async for item in response:
-            if 'choices' not in item or len(item.choices) == 0:
+            if not hasattr(item, 'choices') or len(item.choices) == 0:
                 continue
             delta = item.choices[0].delta
-            if 'content' in delta:
+            if getattr(delta, 'content', None):
                 answer += delta.content
                 yield answer, 'not_finished'
         answer = answer.strip()
@@ -167,7 +181,7 @@ class OpenAIHelper:
                     logging.warning(f'Error while summarising chat history: {str(e)}. Popping elements instead...')
                     self.conversations[chat_id] = self.conversations[chat_id][-self.config['max_history_size']:]
 
-            return await openai.ChatCompletion.acreate(
+            return await self.client.chat.completions.create(
                 model=self.config['model'],
                 messages=self.conversations[chat_id],
                 temperature=self.config['temperature'],
@@ -178,11 +192,14 @@ class OpenAIHelper:
                 stream=stream
             )
 
-        except openai.error.RateLimitError as e:
+        except RateLimitError as e:
             raise Exception(f"⚠️ _{localized_text('openai_rate_limit', bot_language)}._ ⚠️\n{str(e)}") from e
 
-        except openai.error.InvalidRequestError as e:
+        except BadRequestError as e:
             raise Exception(f"⚠️ _{localized_text('openai_invalid', bot_language)}._ ⚠️\n{str(e)}") from e
+
+        except OpenAIError as e:
+            raise Exception(f"⚠️ _{localized_text('error', bot_language)}._ ⚠️\n{str(e)}") from e
 
         except Exception as e:
             raise Exception(f"⚠️ _{localized_text('error', bot_language)}._ ⚠️\n{str(e)}") from e
@@ -195,20 +212,20 @@ class OpenAIHelper:
         """
         bot_language = self.config['bot_language']
         try:
-            response = await openai.Image.acreate(
+            response = await self.client.images.generate(
                 prompt=prompt,
                 n=1,
                 size=self.config['image_size']
             )
 
-            if 'data' not in response or len(response['data']) == 0:
+            if not response.data:
                 logging.error(f'No response from GPT: {str(response)}')
                 raise Exception(
                     f"⚠️ _{localized_text('error', bot_language)}._ "
                     f"⚠️\n{localized_text('try_again', bot_language)}."
                 )
 
-            return response['data'][0]['url'], self.config['image_size']
+            return response.data[0].url, self.config['image_size']
         except Exception as e:
             raise Exception(f"⚠️ _{localized_text('error', bot_language)}._ ⚠️\n{str(e)}") from e
 
@@ -218,7 +235,10 @@ class OpenAIHelper:
         """
         try:
             with open(filename, "rb") as audio:
-                result = await openai.Audio.atranscribe("whisper-1", audio)
+                result = await self.client.audio.transcriptions.create(
+                    model="whisper-1",
+                    file=audio
+                )
                 return result.text
         except Exception as e:
             logging.exception(e)
@@ -264,12 +284,12 @@ class OpenAIHelper:
             {"role": "assistant", "content": "Summarize this conversation in 700 characters or less"},
             {"role": "user", "content": str(conversation)}
         ]
-        response = await openai.ChatCompletion.acreate(
+        response = await self.client.chat.completions.create(
             model=self.config['model'],
             messages=messages,
             temperature=0.4
         )
-        return response.choices[0]['message']['content']
+        return response.choices[0].message.content or ''
 
     def __max_model_tokens(self):
         if self.config['model'] in GPT_3_MODELS:
@@ -278,6 +298,8 @@ class OpenAIHelper:
             return 8192
         if self.config['model'] in GPT_4_32K_MODELS:
             return 32768
+        if self.config['model'] in GPT_5_MODELS:
+            return 131072
         raise NotImplementedError(
             f"Max tokens for model {self.config['model']} is not implemented yet."
         )
@@ -293,12 +315,15 @@ class OpenAIHelper:
         try:
             encoding = tiktoken.encoding_for_model(model)
         except KeyError:
-            encoding = tiktoken.get_encoding("gpt-3.5-turbo")
+            encoding = tiktoken.get_encoding("cl100k_base")
 
         if model in GPT_3_MODELS:
             tokens_per_message = 4  # every message follows <|start|>{role/name}\n{content}<|end|>\n
             tokens_per_name = -1  # if there's a name, the role is omitted
         elif model in GPT_4_MODELS + GPT_4_32K_MODELS:
+            tokens_per_message = 3
+            tokens_per_name = 1
+        elif model in GPT_5_MODELS:
             tokens_per_message = 3
             tokens_per_name = 1
         else:
@@ -319,7 +344,7 @@ class OpenAIHelper:
         :return: dollar amount of usage this month
         """
         headers = {
-            "Authorization": f"Bearer {openai.api_key}"
+            "Authorization": f"Bearer {self.api_key}"
         }
         # calculate first and last day of current month
         today = date.today()
@@ -330,7 +355,20 @@ class OpenAIHelper:
             "start_date": first_day,
             "end_date": last_day
         }
-        response = requests.get("https://api.openai.com/dashboard/billing/usage", headers=headers, params=params)
-        billing_data = json.loads(response.text)
+        proxies = None
+        if self.proxy:
+            proxies = {
+                "http": self.proxy,
+                "https": self.proxy
+            }
+        response = requests.get(
+            "https://api.openai.com/dashboard/billing/usage",
+            headers=headers,
+            params=params,
+            proxies=proxies,
+            timeout=30
+        )
+        response.raise_for_status()
+        billing_data = response.json()
         usage_month = billing_data["total_usage"] / 100  # convert cent amount to dollars
         return usage_month
